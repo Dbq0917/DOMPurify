@@ -756,6 +756,94 @@
       ]);
     });
 
+    QUnit.test('note content survives regardless of placement', (assert) => {
+      const template = '<template><span>note placeholder</span></template>';
+      assert.equal(
+        DOMPurify.sanitize(template),
+        '<template><span>note placeholder</span></template>',
+        'leading template is kept'
+      );
+      assert.equal(
+        DOMPurify.sanitize('before ' + template),
+        'before <template><span>note placeholder</span></template>',
+        'inline template is kept'
+      );
+
+      const icons =
+        '<svg><use href="#icon-1"></use><use xlink:href="#icon-2"></use>' +
+        '<use href="https://example.com/icon.svg#icon-3"></use></svg>';
+      const iconOutput = DOMPurify.sanitize(icons);
+      assert.ok(
+        iconOutput.indexOf('href="#icon-1"') !== -1 &&
+          iconOutput.indexOf('xlink:href="#icon-2"') !== -1,
+        'local icon references are kept: ' + iconOutput
+      );
+      assert.notOk(
+        /example\.com/.test(iconOutput),
+        'remote icon references are dropped: ' + iconOutput
+      );
+      assert.equal(
+        DOMPurify.sanitize(icons, { FORBID_TAGS: ['use'] }),
+        '<svg></svg>',
+        'an explicit FORBID_TAGS still wins'
+      );
+
+      const foreign =
+        '<svg><foreignObject><!-- a harmless note --><div>x</div>' +
+        '</foreignObject></svg>';
+      assert.equal(
+        DOMPurify.sanitize(foreign, { ADD_TAGS: ['foreignObject'] }),
+        '<svg><foreignObject><!-- a harmless note --><div>x</div>' +
+          '</foreignObject></svg>',
+        'a safe foreignObject comment and its HTML child are kept'
+      );
+      assert.equal(
+        DOMPurify.sanitize(foreign),
+        '<svg><!-- a harmless note --></svg>',
+        'a safe foreignObject comment survives even when the element is removed'
+      );
+      assert.equal(
+        DOMPurify.sanitize('<div><!-- a harmless note --></div>'),
+        '<div></div>',
+        'comments elsewhere still follow the allow-list'
+      );
+
+      assert.equal(
+        DOMPurify.sanitize('<div><noscript>0123456789</noscript></div>'),
+        '<div>0123456789</div>',
+        'plain noscript fallback text is kept'
+      );
+      assert.equal(
+        DOMPurify.sanitize(
+          '<div><noscript><b>0123456789</b></noscript></div>'
+        ),
+        '<div></div>',
+        'noscript markup is still dropped'
+      );
+
+      let notes = '<div>';
+      for (let i = 0; i < 37; i++) {
+        notes += '<x-note-' + i + '>说明' + i + '</x-note-' + i + '>';
+      }
+
+      notes += '</div>';
+      const noteOutput = DOMPurify.sanitize(notes);
+      assert.equal(
+        (noteOutput.match(/说明/g) || []).length,
+        37,
+        'every custom-tag note is retained'
+      );
+
+      assert.equal(
+        DOMPurify.sanitize(
+          '<a href="data:text/html,<script>alert(1)</script>">x</a>' +
+            '<img src="data:image/png;base64,AAAA">'
+        ),
+        '<a>x</a><img src="data:image/png;base64,AAAA">',
+        'dangerous data URLs are dropped and image data URLs are kept'
+      );
+    });
+
     QUnit.test(
       'entity round-trip — github.com/cure53/DOMPurify/issues/283',
       (assert) => {

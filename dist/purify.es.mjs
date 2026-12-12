@@ -1107,6 +1107,7 @@ function createDOMPurify() {
 	const removeChild = lookupGetter(ElementPrototype, "removeChild");
 	const removeAttributeNode = lookupGetter(ElementPrototype, "removeAttributeNode");
 	const getNextSibling = lookupGetter(ElementPrototype, "nextSibling");
+	const getFirstChild = lookupGetter(ElementPrototype, "firstChild");
 	const getChildNodes = lookupGetter(ElementPrototype, "childNodes");
 	const getParentNode = lookupGetter(ElementPrototype, "parentNode");
 	const getShadowRoot = lookupGetter(ElementPrototype, "shadowRoot");
@@ -1230,6 +1231,7 @@ function createDOMPurify() {
 	let SANITIZE_NAMED_PROPS = false;
 	const SANITIZE_NAMED_PROPS_PREFIX = "user-content-";
 	let KEEP_CONTENT = true;
+	const KEPT_COMMENTS = /* @__PURE__ */ new WeakSet();
 	let IN_PLACE = false;
 	let IN_PLACE_VISITED = null;
 	let IN_PLACE_RETURNS = null;
@@ -1420,6 +1422,10 @@ function createDOMPurify() {
 				if (ALLOWED_ATTR === DEFAULT_ALLOWED_ATTR) ALLOWED_ATTR = cloneSet(ALLOWED_ATTR);
 				addToSet(ALLOWED_ATTR, cfg.ADD_ATTR, transformCaseFunc);
 			}
+		}
+		if (ALLOWED_TAGS.foreignobject && !objectHasOwnProperty(HTML_INTEGRATION_POINTS, "foreignobject")) {
+			if (HTML_INTEGRATION_POINTS === DEFAULT_HTML_INTEGRATION_POINTS) HTML_INTEGRATION_POINTS = clone(HTML_INTEGRATION_POINTS);
+			HTML_INTEGRATION_POINTS.foreignobject = true;
 		}
 		if (objectHasOwnProperty(cfg, "ADD_FORBID_CONTENTS") && arrayIsArray(cfg.ADD_FORBID_CONTENTS)) {
 			if (FORBID_CONTENTS === DEFAULT_FORBID_CONTENTS) FORBID_CONTENTS = cloneSet(FORBID_CONTENTS);
@@ -1901,6 +1907,13 @@ function createDOMPurify() {
 			} catch (_) {}
 		}
 		const body = doc.body || doc.documentElement;
+		if (NAMESPACE === HTML_NAMESPACE && !WHOLE_DOCUMENT && PARSER_MEDIA_TYPE !== "application/xhtml+xml" && doc.head && body !== doc.head) {
+			const headTemplates = doc.head.querySelectorAll("template");
+			for (let i = headTemplates.length - 1; i >= 0; --i) {
+				const template = headTemplates[i];
+				if (getParentNode(template) === doc.head) body.insertBefore(template, getFirstChild(body));
+			}
+		}
 		if (dirty && leadingWhitespace) body.insertBefore(document.createTextNode(leadingWhitespace), body.childNodes[0] || null);
 		if (NAMESPACE === HTML_NAMESPACE) return getElementsByTagName.call(doc, WHOLE_DOCUMENT ? "html" : "body")[0];
 		return WHOLE_DOCUMENT ? doc.documentElement : body;
@@ -2137,13 +2150,30 @@ function createDOMPurify() {
 	* @return true if the node was removed, false if kept
 	*/
 	const _sanitizeDisallowedNode = function _sanitizeDisallowedNode(currentNode, tagName, root) {
+		if (!FORBID_TAGS[tagName] && _isSafeLocalSvgUse(currentNode, tagName)) return false;
+		if (tagName === "#comment" && (KEPT_COMMENTS.has(currentNode) || _isInsideForeignObject(currentNode))) return false;
+		if (tagName === "foreignobject" && KEEP_CONTENT && currentNode !== root) {
+			const parentNode = getParentNode(currentNode);
+			if (parentNode) {
+				const nextSibling = getNextSibling(currentNode);
+				for (const child of arraySlice(getChildNodes(currentNode))) if (_readNodeType(child) === NODE_TYPE.comment && !regExpTest(COMMENT_UNSAFE, child.data)) {
+					KEPT_COMMENTS.add(child);
+					parentNode.insertBefore(child, nextSibling);
+				}
+			}
+		}
 		if (!FORBID_TAGS[tagName] && _isBasicCustomElement(tagName) && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.tagNameCheck, tagName)) return false;
-		if (KEEP_CONTENT && !FORBID_CONTENTS[tagName] && !FORBID_CONTENTS[stringToLowerCase(tagName)]) {
+		if (KEEP_CONTENT && !FORBID_CONTENTS[tagName] && !FORBID_CONTENTS[stringToLowerCase(tagName)] || tagName === "noscript" && _hasOnlyTextChildren(currentNode)) {
 			const parentNode = getParentNode(currentNode);
 			const childNodes = getChildNodes(currentNode);
 			if (childNodes && parentNode && currentNode !== root) {
-				const childCount = childNodes.length;
-				for (let i = childCount - 1; i >= 0; --i) parentNode.insertBefore(childNodes[i], getNextSibling(currentNode));
+				let childCount = childNodes.length;
+				const nextSibling = getNextSibling(currentNode);
+				while (childCount-- > 0) {
+					const child = getFirstChild(currentNode);
+					if (!child) break;
+					parentNode.insertBefore(child, nextSibling);
+				}
 			}
 		}
 		_forceRemove(currentNode);
@@ -2178,6 +2208,54 @@ function createDOMPurify() {
 		if (currentNode === root || getParentNode(currentNode) !== null) return false;
 		if (IN_PLACE) _neutralizeSubtree(currentNode);
 		_unmarkVisited(currentNode);
+		return true;
+	};
+	/**
+	* A same-document fragment reference (`#icon`) cannot make the browser
+	* fetch a resource. Such a reference on an SVG <use> is safe to keep when
+	* the element is otherwise outside the allow-list.
+	*
+	* @param currentNode the node to inspect
+	* @param tagName the node's transformCaseFunc'd tag name
+	* @return true if this is a <use> carrying a local fragment reference
+	*/
+	const _isSafeLocalSvgUse = function _isSafeLocalSvgUse(currentNode, tagName) {
+		if (tagName !== "use") return false;
+		const attributes = _readAttributes(currentNode);
+		if (!attributes) return false;
+		for (const attribute of attributes) {
+			const name = attribute.name, value = attribute.value;
+			const lcName = stringToLowerCase(name);
+			const trimmedValue = stringTrim(value);
+			if ((lcName === "href" || lcName === "xlink:href") && stringIndexOf(trimmedValue, "#") === 0 && trimmedValue.length > 1) return true;
+		}
+		return false;
+	};
+	/**
+	* @param currentNode a node being considered for removal
+	* @return true if the node sits in an HTML integration point created by an
+	*   SVG <foreignObject>
+	*/
+	const _isInsideForeignObject = function _isInsideForeignObject(currentNode) {
+		let parent = getParentNode(currentNode);
+		while (parent && _readNodeType(parent) === NODE_TYPE.element) {
+			if (stringToLowerCase(_readNodeName(parent)) === "foreignobject") return true;
+			parent = getParentNode(parent);
+		}
+		return false;
+	};
+	/**
+	* @param currentNode an element whose children are about to be dropped
+	* @return true if every child is a text node
+	*/
+	const _hasOnlyTextChildren = function _hasOnlyTextChildren(currentNode) {
+		const childNodes = getChildNodes(currentNode);
+		if (!childNodes || childNodes.length === 0) return false;
+		for (const child of childNodes) {
+			if (_readNodeType(child) !== NODE_TYPE.text) return false;
+			const data = child.data;
+			if (stringIndexOf(data, "<") !== -1 || stringIndexOf(data, ">") !== -1 || stringIndexOf(data, "&") !== -1) return false;
+		}
 		return true;
 	};
 	/**
@@ -2240,6 +2318,7 @@ function createDOMPurify() {
 	const _isValidAttribute = function _isValidAttribute(lcTag, lcName, value) {
 		if (FORBID_ATTR[lcName]) return false;
 		if (_isPatchLinkageAttribute(lcName, lcTag)) return false;
+		if (lcTag === "use" && (lcName === "href" || lcName === "xlink:href") && stringIndexOf(stringTrim(value), "#") === 0 && stringTrim(value).length > 1) return true;
 		if (SANITIZE_DOM && (lcName === "id" || lcName === "name") && (value in document || value in formElement)) return false;
 		const nameIsPermitted = ALLOWED_ATTR[lcName] || EXTRA_ELEMENT_HANDLING.attributeCheck instanceof Function && EXTRA_ELEMENT_HANDLING.attributeCheck(lcName, lcTag);
 		if (ALLOW_DATA_ATTR && regExpTest(DATA_ATTR$1, lcName)) return true;

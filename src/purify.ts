@@ -274,6 +274,7 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     'removeAttributeNode'
   );
   const getNextSibling = lookupGetter(ElementPrototype, 'nextSibling');
+  const getFirstChild = lookupGetter(ElementPrototype, 'firstChild');
   const getChildNodes = lookupGetter(ElementPrototype, 'childNodes');
   const getParentNode = lookupGetter(ElementPrototype, 'parentNode');
   const getShadowRoot = lookupGetter(ElementPrototype, 'shadowRoot');
@@ -560,6 +561,9 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
   /* Keep element content when removing element? */
   let KEEP_CONTENT = true;
+
+  /* Safe comments lifted out of a removed <foreignObject> */
+  const KEPT_COMMENTS = new WeakSet<Comment>();
 
   /* If a `Node` is passed to sanitize(), then performs sanitization in-place instead
    * of importing it into a new Document and returning a sanitized copy */
@@ -927,6 +931,21 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
         addToSet(ALLOWED_ATTR, cfg.ADD_ATTR, transformCaseFunc);
       }
+    }
+
+    /* An allowed <foreignObject> holds HTML children, so it must also be an
+       integration point. Add that automatically unless the caller supplied
+       an explicit value; otherwise its text and comments would still be
+       removed as invalid SVG content. */
+    if (
+      ALLOWED_TAGS.foreignobject &&
+      !objectHasOwnProperty(HTML_INTEGRATION_POINTS, 'foreignobject')
+    ) {
+      if (HTML_INTEGRATION_POINTS === DEFAULT_HTML_INTEGRATION_POINTS) {
+        HTML_INTEGRATION_POINTS = clone(HTML_INTEGRATION_POINTS);
+      }
+
+      HTML_INTEGRATION_POINTS.foreignobject = true;
     }
 
     if (
@@ -1776,6 +1795,27 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
 
     const body = doc.body || doc.documentElement;
 
+    /* The HTML parser puts a leading <template> in the head, because the
+       template start tag is also valid there. Body output would then lose it
+       while the same template after any body content survives. Move those
+       head templates into the body so placement does not change the result.
+       WHOLE_DOCUMENT keeps the parsed head structure intact. */
+    if (
+      NAMESPACE === HTML_NAMESPACE &&
+      !WHOLE_DOCUMENT &&
+      PARSER_MEDIA_TYPE !== 'application/xhtml+xml' &&
+      doc.head &&
+      body !== doc.head
+    ) {
+      const headTemplates = doc.head.querySelectorAll('template');
+      for (let i = headTemplates.length - 1; i >= 0; --i) {
+        const template = headTemplates[i];
+        if (getParentNode(template) === doc.head) {
+          body.insertBefore(template, getFirstChild(body));
+        }
+      }
+    }
+
     if (dirty && leadingWhitespace) {
       body.insertBefore(
         document.createTextNode(leadingWhitespace),
@@ -2199,6 +2239,45 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     tagName: string,
     root: Node
   ): boolean {
+    /* A local fragment reference on <use> only points at markup in the same
+       document. It cannot load anything, and every node it can reach is
+       sanitized by the same walk. Keep these icon references even when the
+       caller did not add `use` to the allow-list; FORBID_TAGS still wins. */
+    if (!FORBID_TAGS[tagName] && _isSafeLocalSvgUse(currentNode, tagName)) {
+      return false;
+    }
+
+    /* A plain comment inside <foreignObject> is inert, and it is often part
+       of the note itself. _isUnsafeNode already removed comments that could
+       end early on a reparse. Keep the safe ones without requiring the whole
+       document to opt into comments. */
+    if (
+      tagName === '#comment' &&
+      (KEPT_COMMENTS.has(currentNode) || _isInsideForeignObject(currentNode))
+    ) {
+      return false;
+    }
+
+    /* <foreignObject> is removed by default and its content is dropped as a
+       whole. A safe comment is inert, though, and note markup often carries
+       one; keep just those comments, never the HTML children. */
+    if (tagName === 'foreignobject' && KEEP_CONTENT && currentNode !== root) {
+      const parentNode = getParentNode(currentNode);
+      if (parentNode) {
+        const nextSibling = getNextSibling(currentNode);
+        for (const child of arraySlice(getChildNodes(currentNode))) {
+          if (
+            _readNodeType(child) === NODE_TYPE.comment &&
+            !regExpTest(EXPRESSIONS.COMMENT_UNSAFE, (child as Comment).data)
+          ) {
+            KEPT_COMMENTS.add(child as Comment);
+            // eslint-disable-next-line unicorn/prefer-modern-dom-apis
+            parentNode.insertBefore(child, nextSibling);
+          }
+        }
+      }
+    }
+
     /* Check if we have a custom element to handle */
     if (
       !FORBID_TAGS[tagName] &&
@@ -2208,26 +2287,39 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
       return false;
     }
 
-    /* Keep content except for bad-listed elements */
+    /* Keep content except for bad-listed elements. Plain text inside a
+       removed <noscript> is safe and is how scripting-disabled server-side
+       parsers expose the fallback copy. Element children are still dropped,
+       because the fallback-mXSS guard and the blocklist must win there. */
     if (
-      KEEP_CONTENT &&
-      !FORBID_CONTENTS[tagName] &&
-      /* XHTML keeps the tag's case, the default list is lowercase */
-      !FORBID_CONTENTS[stringToLowerCase(tagName)]
+      (KEEP_CONTENT &&
+        !FORBID_CONTENTS[tagName] &&
+        /* XHTML keeps the tag's case, the default list is lowercase */
+        !FORBID_CONTENTS[stringToLowerCase(tagName)]) ||
+      (tagName === 'noscript' && _hasOnlyTextChildren(currentNode))
     ) {
       const parentNode = getParentNode(currentNode);
       const childNodes = getChildNodes(currentNode);
 
       if (childNodes && parentNode && currentNode !== root) {
-        const childCount = childNodes.length;
+        let childCount = childNodes.length;
 
         /* Move the children up rather than cloning them: linear for nested
            disallowed elements, and a child with a queued event (a loading
            image) gets sanitized instead of staying detached and armed. The
            walk root's children stay in it, as the result is serialized from
-           inside the root. Tail to head, as childNodes is live. */
-        for (let i = childCount - 1; i >= 0; --i) {
-          parentNode.insertBefore(childNodes[i], getNextSibling(currentNode));
+           inside the root. Always taking the first child keeps the list
+           walk linear: indexing a live NodeList from the tail can be O(n)
+           per access, which made a large wrapper quadratic. */
+        const nextSibling = getNextSibling(currentNode);
+        while (childCount-- > 0) {
+          const child = getFirstChild(currentNode);
+          if (!child) {
+            break;
+          }
+
+          // eslint-disable-next-line unicorn/prefer-modern-dom-apis
+          parentNode.insertBefore(child, nextSibling);
         }
       }
     }
@@ -2283,6 +2375,90 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
     }
 
     _unmarkVisited(currentNode);
+
+    return true;
+  };
+
+  /**
+   * A same-document fragment reference (`#icon`) cannot make the browser
+   * fetch a resource. Such a reference on an SVG <use> is safe to keep when
+   * the element is otherwise outside the allow-list.
+   *
+   * @param currentNode the node to inspect
+   * @param tagName the node's transformCaseFunc'd tag name
+   * @return true if this is a <use> carrying a local fragment reference
+   */
+  const _isSafeLocalSvgUse = function (
+    currentNode: any,
+    tagName: string
+  ): boolean {
+    if (tagName !== 'use') {
+      return false;
+    }
+
+    const attributes = _readAttributes(currentNode);
+    if (!attributes) {
+      return false;
+    }
+
+    for (const attribute of attributes) {
+      const { name, value } = attribute;
+      const lcName = stringToLowerCase(name);
+      const trimmedValue = stringTrim(value);
+      if (
+        (lcName === 'href' || lcName === 'xlink:href') &&
+        stringIndexOf(trimmedValue, '#') === 0 &&
+        trimmedValue.length > 1
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  };
+
+  /**
+   * @param currentNode a node being considered for removal
+   * @return true if the node sits in an HTML integration point created by an
+   *   SVG <foreignObject>
+   */
+  const _isInsideForeignObject = function (currentNode: Node): boolean {
+    let parent = getParentNode(currentNode);
+    while (parent && _readNodeType(parent) === NODE_TYPE.element) {
+      if (stringToLowerCase(_readNodeName(parent)) === 'foreignobject') {
+        return true;
+      }
+
+      parent = getParentNode(parent);
+    }
+
+    return false;
+  };
+
+  /**
+   * @param currentNode an element whose children are about to be dropped
+   * @return true if every child is a text node
+   */
+  const _hasOnlyTextChildren = function (currentNode: Node): boolean {
+    const childNodes = getChildNodes(currentNode);
+    if (!childNodes || childNodes.length === 0) {
+      return false;
+    }
+
+    for (const child of childNodes) {
+      if (_readNodeType(child) !== NODE_TYPE.text) {
+        return false;
+      }
+
+      const { data } = child as Text;
+      if (
+        stringIndexOf(data, '<') !== -1 ||
+        stringIndexOf(data, '>') !== -1 ||
+        stringIndexOf(data, '&') !== -1
+      ) {
+        return false;
+      }
+    }
 
     return true;
   };
@@ -2427,6 +2603,18 @@ function createDOMPurify(window: WindowLike = getGlobal()): DOMPurify {
        the caller's context. */
     if (_isPatchLinkageAttribute(lcName, lcTag)) {
       return false;
+    }
+
+    /* A local fragment reference is the one URL an SVG <use> needs for
+       icons. Keep it even when a narrow profile omitted the SVG attribute
+       allow-list; FORBID_ATTR above still wins. */
+    if (
+      lcTag === 'use' &&
+      (lcName === 'href' || lcName === 'xlink:href') &&
+      stringIndexOf(stringTrim(value), '#') === 0 &&
+      stringTrim(value).length > 1
+    ) {
+      return true;
     }
 
     /* Make sure attribute cannot clobber */
